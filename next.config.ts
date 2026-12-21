@@ -1,0 +1,54 @@
+import type { NextConfig } from "next";
+
+const SECURITY_HEADERS = [
+  { key: "X-DNS-Prefetch-Control", value: "on" },
+  { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
+  { key: "X-Frame-Options", value: "DENY" },
+  { key: "X-Content-Type-Options", value: "nosniff" },
+  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+  {
+    key: "Permissions-Policy",
+    value: "camera=(), microphone=(), geolocation=(), browsing-topics=()",
+  },
+];
+
+const nextConfig: NextConfig = {
+  images: {
+    remotePatterns: [
+      {
+        protocol: "https",
+        hostname: "**.supabase.co",
+      },
+    ],
+  },
+  async headers() {
+    const privatePaths = [
+      "/dashboard/:path*",
+      "/admin/:path*",
+      "/api/:path*",
+      "/billing/:path*",
+      "/subscription/:path*",
+      "/revision/:path*",
+      "/study-planner/:path*",
+      "/performance/:path*",
+      "/referrals/:path*",
+      "/offers/:path*",
+      "/exams/:path*",
+      "/results/:path*",
+      "/profile/:path*",
+      "/onboarding/:path*",
+    ];
+    return [
+      {
+        source: "/(.*)",
+        headers: SECURITY_HEADERS,
+      },
+      ...privatePaths.map((source) => ({
+        source,
+        headers: [{ key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" }],
+      })),
+    ];
+  },
+};
+
+export default nextConfig;
