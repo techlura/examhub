@@ -214,15 +214,71 @@ export const submitAttemptSchema = z.object({
   autoSubmitted: z.boolean().optional().default(false),
 });
 
+const SAFE_COUPON_CODE_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{1,31}$/;
+const UUID_EXACT_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_PROOF_FILENAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,120}\.(png|jpg|jpeg|webp|pdf)$/i;
+
+/**
+ * Normalizes a coupon code into trimmed uppercase while leaving character validation to Zod.
+ */
+export function normalizeCouponCode(raw: string | null | undefined): string {
+  return (raw || "").trim().toUpperCase();
+}
+
+/**
+ * Validates that a payment proof storage path is strictly scoped to `<userId>/<filename>.<ext>`
+ * without path traversal, percent-encoding, backslashes, nested folders, or unsupported extensions.
+ */
+export function isValidPaymentProofPath(storagePath: string, userId: string): boolean {
+  if (!storagePath || !userId || !UUID_EXACT_REGEX.test(userId)) {
+    return false;
+  }
+  const trimmed = storagePath.trim();
+  if (
+    trimmed !== storagePath ||
+    trimmed.includes("..") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("%") ||
+    trimmed.includes("?") ||
+    trimmed.includes("#") ||
+    trimmed.includes("\0")
+  ) {
+    return false;
+  }
+  const segments = trimmed.split("/");
+  if (segments.length !== 2) {
+    return false;
+  }
+  const [folder, filename] = segments;
+  if (folder !== userId) {
+    return false;
+  }
+  return SAFE_PROOF_FILENAME_REGEX.test(filename);
+}
+
 export const createOrderSchema = z.object({
   planId: z.string().uuid(),
-  couponCode: z.string().trim().max(32).optional().nullable(),
+  couponCode: z
+    .string()
+    .trim()
+    .max(32)
+    .refine(
+      (val) => val === "" || SAFE_COUPON_CODE_REGEX.test(val),
+      "Coupon code contains invalid characters"
+    )
+    .optional()
+    .nullable(),
   campaignId: z.string().uuid().optional().nullable(),
 });
 
 export const couponValidateSchema = z.object({
   planId: z.string().uuid(),
-  couponCode: z.string().trim().min(2).max(32),
+  couponCode: z
+    .string()
+    .trim()
+    .min(2, "Coupon code must be at least 2 characters")
+    .max(32)
+    .regex(SAFE_COUPON_CODE_REGEX, "Coupon code contains invalid characters"),
 });
 
 export const couponUpsertSchema = z.object({

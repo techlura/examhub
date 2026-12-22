@@ -34,15 +34,44 @@ import { formatDateTime } from "@/lib/utils";
 export default async function StudentDashboardPage() {
   const session = await requireAuthenticatedSession();
   if (session.dbError) {
+    if (session.roleVerified && session.isAdmin) {
+      return (
+        <DashboardShell
+          userName={session.profile?.full_name || "Admin"}
+          userEmail={session.email}
+          studentCategory={session.profile?.student_category ?? null}
+          isAdmin={true}
+          hasPremium={false}
+        >
+          <AdminDbErrorCard error={session.dbError} />
+        </DashboardShell>
+      );
+    }
+
     return (
       <DashboardShell
-        userName={session.profile?.full_name || "User"}
+        userName={session.profile?.full_name || "Student"}
         userEmail={session.email}
         studentCategory={session.profile?.student_category ?? null}
-        isAdmin={session.isAdmin}
+        isAdmin={false}
         hasPremium={false}
       >
-        <AdminDbErrorCard error={session.dbError} />
+        <Card className="border-amber-200 bg-[#FFFFFF]">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-lg text-[#172033]">
+              <AlertTriangle className="h-5 w-5 text-amber-600" />
+              Service Temporarily Unavailable
+            </CardTitle>
+            <CardDescription>
+              We could not load your student dashboard right now. Please try again shortly.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Button asChild>
+              <Link href="/dashboard">Retry</Link>
+            </Button>
+          </CardContent>
+        </Card>
       </DashboardShell>
     );
   }

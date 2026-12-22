@@ -2,6 +2,7 @@ import { cache } from "react";
 import { redirect } from "next/navigation";
 import { createServerSupabaseClient, createAdminSupabaseClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured, isSupabaseSecretConfigured } from "@/lib/env";
+import { resolveAdminSessionGuard } from "@/lib/auth/admin-guard";
 import {
   resolveEffectiveEntitlements,
   type EffectiveEntitlements,
@@ -62,6 +63,7 @@ export interface CurrentSessionContext {
   regulation: RegulationSummary | null;
   branch: BranchSummary | null;
   roles: AppRole[];
+  roleVerified: boolean;
   isAdmin: boolean;
   productGrants: ProductAccessGrant[];
   entitlements: EffectiveEntitlements;
@@ -153,10 +155,12 @@ export const getCurrentSessionContext = cache(async (): Promise<CurrentSessionCo
       branch = (brRes.data as BranchSummary | null) ?? null;
     }
 
+    const roleVerified = !rolesRes.error;
     const roles = ((rolesRes.data ?? []) as Array<{ role: AppRole }>).map((r) => r.role);
-    if (!dbError && roles.length === 0) {
+    if (roleVerified && roles.length === 0) {
       roles.push("student");
     }
+    const isAdmin = roleVerified && (roles.includes("admin") || roles.includes("super_admin"));
 
     const grants: ProductAccessGrant[] = (
       (accessRes.data ?? []) as Array<{
@@ -236,7 +240,8 @@ export const getCurrentSessionContext = cache(async (): Promise<CurrentSessionCo
       regulation,
       branch,
       roles,
-      isAdmin: roles.includes("admin") || roles.includes("super_admin"),
+      roleVerified,
+      isAdmin,
       productGrants: grants,
       entitlements,
       dbError,
@@ -252,6 +257,7 @@ export const getCurrentSessionContext = cache(async (): Promise<CurrentSessionCo
       regulation: null,
       branch: null,
       roles: [],
+      roleVerified: false,
       isAdmin: false,
       productGrants: [],
       entitlements: resolveEffectiveEntitlements([]),
@@ -276,11 +282,12 @@ export async function requireAuthenticatedSession(): Promise<CurrentSessionConte
 
 export async function requireAdminSession(): Promise<CurrentSessionContext> {
   const ctx = await requireAuthenticatedSession();
-  if (ctx.dbError) {
-    return ctx;
-  }
-  if (!ctx.isAdmin) {
-    redirect("/dashboard");
+  const decision = resolveAdminSessionGuard({
+    roleVerified: ctx.roleVerified,
+    isAdmin: ctx.isAdmin,
+  });
+  if (!decision.allowed) {
+    redirect(decision.redirectTo);
   }
   return ctx;
 }

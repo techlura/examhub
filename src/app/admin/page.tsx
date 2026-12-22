@@ -36,6 +36,10 @@ import { formatCurrencyINR } from "@/lib/utils";
 export default async function AdminOverviewPage() {
   const session = await requireAdminSession();
 
+  if (!session.roleVerified || !session.isAdmin) {
+    redirect("/dashboard");
+  }
+
   if (session.dbError) {
     return (
       <DashboardShell

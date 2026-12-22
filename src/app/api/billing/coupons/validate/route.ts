@@ -1,13 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentSessionContext } from "@/lib/auth/session";
 import { createAdminSupabaseClient } from "@/lib/supabase/server";
-import { couponValidateSchema } from "@/lib/validation/schemas";
+import { couponValidateSchema, normalizeCouponCode } from "@/lib/validation/schemas";
 import { evaluateCouponForOrder, type CouponRule } from "@/lib/growth/coupons";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 
 export async function POST(request: NextRequest) {
   const session = await getCurrentSessionContext();
   if (!session) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
+  }
+  if (session.profile?.account_status === "suspended") {
+    return NextResponse.json({ error: "Account suspended" }, { status: 403 });
+  }
+
+  const rl = checkRateLimit(`coupon-validate:${session.userId}`, 15, 60_000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: `Too many coupon validation requests. Retry in ${rl.retryAfterSeconds}s.` },
+      { status: 429 }
+    );
   }
 
   let body: unknown;
@@ -19,7 +31,10 @@ export async function POST(request: NextRequest) {
 
   const parsed = couponValidateSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: "Enter a valid coupon code" }, { status: 400 });
+    return NextResponse.json(
+      { error: parsed.error.issues[0]?.message || "Enter a valid coupon code" },
+      { status: 400 }
+    );
   }
 
   const admin = createAdminSupabaseClient();
@@ -29,20 +44,20 @@ export async function POST(request: NextRequest) {
 
   const { data: plan } = await admin
     .from("examhub_plans")
-    .select("id, code, name, price_inr, is_active")
+    .select("id, code, name, price_inr, is_active, is_visible")
     .eq("id", parsed.data.planId)
     .eq("is_active", true)
     .maybeSingle();
 
-  if (!plan) {
+  if (!plan || (plan as { is_visible?: boolean }).is_visible === false) {
     return NextResponse.json({ error: "Plan not found or inactive" }, { status: 404 });
   }
 
-  const cleanCode = parsed.data.couponCode.trim().toUpperCase();
+  const cleanCode = normalizeCouponCode(parsed.data.couponCode);
   const { data: coupon, error: couponErr } = await admin
     .from("examhub_coupons")
     .select("*")
-    .ilike("code", cleanCode)
+    .eq("code", cleanCode)
     .maybeSingle();
 
   if (couponErr?.message?.includes("does not exist")) {

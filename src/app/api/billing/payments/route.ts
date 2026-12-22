@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentSessionContext } from "@/lib/auth/session";
 import { createAdminSupabaseClient } from "@/lib/supabase/server";
-import { submitPaymentSchema } from "@/lib/validation/schemas";
+import { isValidPaymentProofPath, submitPaymentSchema } from "@/lib/validation/schemas";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 import { recordFunnelEvent } from "@/lib/analytics/track-event";
 import { logServerEvent } from "@/lib/logging/logger";
@@ -49,8 +49,12 @@ export async function POST(request: NextRequest) {
     proofStoragePath,
   } = parsed.data;
 
-  // Verify proof path belongs to current user if provided
-  if (proofStoragePath && !proofStoragePath.startsWith(`${session.userId}/`)) {
+  // Strictly validate proof path belongs to current user's UUID folder without traversal or invalid extensions
+  if (
+    proofStoragePath &&
+    (!proofStoragePath.startsWith(`${session.userId}/`) ||
+      !isValidPaymentProofPath(proofStoragePath, session.userId))
+  ) {
     return NextResponse.json({ error: "Invalid payment proof path" }, { status: 403 });
   }
 
@@ -64,6 +68,84 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // Prefer atomic transactional RPC (serializes order & UTR locks cleanly under concurrency)
+  const rpcRes = await admin.rpc("examhub_submit_payment_atomic", {
+    p_user_id: session.userId,
+    p_order_id: orderId,
+    p_plan_id: planId ?? null,
+    p_amount_paid_inr: amountPaidInr ?? null,
+    p_payment_date: paymentDate ?? null,
+    p_transaction_reference: transactionReference,
+    p_proof_storage_path: proofStoragePath || null,
+  });
+
+  if (rpcRes.error) {
+    const rpcErrCode = (rpcRes.error as { code?: string }).code ?? "";
+    const rpcErrMsg = (rpcRes.error.message || "").toLowerCase();
+    const isRpcMissing =
+      rpcErrCode === "42883" ||
+      rpcErrCode === "PGRST202" ||
+      rpcErrMsg.includes("could not find the function") ||
+      rpcErrMsg.includes("does not exist");
+
+    if (!isRpcMissing) {
+      if (rpcErrCode === "23505" || rpcErrMsg.includes("duplicate")) {
+        return NextResponse.json(
+          { error: "A pending or verified payment already exists for this order or transaction reference." },
+          { status: 409 }
+        );
+      }
+      logServerEvent({
+        level: "error",
+        category: "payment",
+        message: rpcRes.error.message || "Payment submission RPC failed",
+        context: { orderId },
+      });
+      return NextResponse.json({ error: "Could not record payment submission" }, { status: 500 });
+    }
+  } else if (rpcRes.data) {
+    const out = rpcRes.data as {
+      ok?: boolean;
+      httpStatus?: number;
+      error?: string;
+      payment?: Record<string, unknown>;
+      order?: {
+        id: string;
+        order_reference: string;
+        amount_inr: number;
+        plan_code_snapshot?: string | null;
+      };
+    };
+    if (!out.ok || !out.payment || !out.order) {
+      return NextResponse.json(
+        { error: out.error || "Could not record payment submission" },
+        { status: out.httpStatus || 409 }
+      );
+    }
+
+    await admin.from("examhub_notifications").insert({
+      user_id: session.userId,
+      title: "Payment Proof Submitted",
+      message: `Your UPI reference ${transactionReference} (₹${out.order.amount_inr}) for order ${out.order.order_reference} is pending admin verification.`,
+      category: "payment",
+    });
+
+    await recordFunnelEvent(admin, {
+      eventName: "payment_submitted",
+      userId: session.userId,
+      planCode: out.order.plan_code_snapshot ?? null,
+      metadata: { orderId: out.order.id, amountInr: out.order.amount_inr },
+    });
+
+    return NextResponse.json({
+      success: true,
+      payment: out.payment,
+      message:
+        "Payment submitted for verification. Paid access activates only after an administrator verifies your transaction.",
+    });
+  }
+
+  // Fallback path when migration 0013 RPC is not yet installed
   const { data: order } = await admin
     .from("examhub_orders")
     .select("*")
@@ -75,8 +157,20 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
-  if (order.status === "paid") {
-    return NextResponse.json({ error: "Order is already paid and verified" }, { status: 400 });
+  if (order.status === "paid" || order.status === "rejected" || order.status === "cancelled") {
+    return NextResponse.json(
+      {
+        error: `This order is ${order.status} and cannot accept payment submissions. Please start a new order.`,
+      },
+      { status: 409 }
+    );
+  }
+
+  if (order.status !== "pending_payment") {
+    return NextResponse.json(
+      { error: "A payment submission already exists for this order." },
+      { status: 409 }
+    );
   }
 
   if (planId && planId !== order.plan_id) {
@@ -95,16 +189,20 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Prevent reusing any already pending or verified transaction reference
-  const { data: existingTx } = await admin
+  // Prevent reusing any already pending or verified transaction reference (exact match, no SQL wildcards)
+  const { data: candidateTxs } = await admin
     .from("examhub_payments")
-    .select("id, status")
-    .ilike("transaction_reference", transactionReference)
+    .select("id, status, transaction_reference")
     .in("status", ["pending", "verified"])
-    .limit(1);
+    .limit(500);
 
-  if (existingTx && existingTx.length > 0) {
-    const st = existingTx[0].status;
+  const normalizedRef = transactionReference.trim().toLowerCase();
+  const existingTx = (candidateTxs ?? []).find(
+    (p) => (p.transaction_reference || "").trim().toLowerCase() === normalizedRef
+  );
+
+  if (existingTx) {
+    const st = existingTx.status;
     return NextResponse.json(
       {
         error:
@@ -159,6 +257,13 @@ export async function POST(request: NextRequest) {
   }
 
   if (payErr || !payment) {
+    const payErrCode = (payErr as { code?: string } | null)?.code ?? "";
+    if (payErrCode === "23505" || payErr?.message?.toLowerCase().includes("duplicate")) {
+      return NextResponse.json(
+        { error: "A pending or verified payment already exists for this order or transaction reference." },
+        { status: 409 }
+      );
+    }
     logServerEvent({
       level: "error",
       category: "payment",
