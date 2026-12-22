@@ -118,3 +118,59 @@ export function evaluateCouponForOrder(params: {
     finalPriceInr,
   };
 }
+
+export interface CampaignRule {
+  id: string;
+  is_active: boolean;
+  starts_at: string | null;
+  expires_at: string | null;
+  applicable_plan_codes: string[];
+}
+
+export interface CampaignEligibilityResult {
+  valid: boolean;
+  error?: string;
+}
+
+/**
+ * Pure server-side promotional campaign eligibility validator.
+ * Enforces active status, start/end date windows, and plan applicability.
+ */
+export function evaluateCampaignEligibility(params: {
+  campaign: CampaignRule;
+  planCode: string;
+  nowMs?: number;
+}): CampaignEligibilityResult {
+  const { campaign, planCode, nowMs = Date.now() } = params;
+
+  if (!campaign.is_active) {
+    return { valid: false, error: "This promotional campaign is currently inactive." };
+  }
+
+  if (campaign.starts_at) {
+    const startMs = new Date(campaign.starts_at).getTime();
+    if (!Number.isNaN(startMs) && nowMs < startMs) {
+      return { valid: false, error: "This promotional campaign has not started yet." };
+    }
+  }
+
+  if (campaign.expires_at) {
+    const expMs = new Date(campaign.expires_at).getTime();
+    if (!Number.isNaN(expMs) && nowMs >= expMs) {
+      return { valid: false, error: "This promotional campaign has expired." };
+    }
+  }
+
+  if (
+    Array.isArray(campaign.applicable_plan_codes) &&
+    campaign.applicable_plan_codes.length > 0 &&
+    !campaign.applicable_plan_codes.includes(planCode)
+  ) {
+    return {
+      valid: false,
+      error: `This promotional campaign does not apply to ${planCode.replace("_", " ")}.`,
+    };
+  }
+
+  return { valid: true };
+}

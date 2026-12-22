@@ -13,12 +13,21 @@ export async function GET(request: NextRequest) {
   }
 
   if (session.dbError) {
+    if (session.roleVerified && session.isAdmin) {
+      return NextResponse.json(
+        {
+          error: `Signed in, but database verification failed: ${session.dbError}. Apply migration 202612210004_examhub_grants_and_fixes.sql in Supabase SQL Editor.`,
+          redirectTo: "/admin",
+        },
+        { status: 500 }
+      );
+    }
+
     return NextResponse.json(
       {
-        error: `Signed in, but database verification failed: ${session.dbError}. Apply migration 202612210004_examhub_grants_and_fixes.sql in Supabase SQL Editor.`,
-        redirectTo: session.isAdmin ? "/admin" : "/dashboard",
+        error: "Signed in, but account verification is temporarily unavailable. Please try again shortly.",
       },
-      { status: 500 }
+      { status: 503 }
     );
   }
 

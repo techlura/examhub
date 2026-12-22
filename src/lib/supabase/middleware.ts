@@ -26,6 +26,7 @@ const PROTECTED_PREFIXES = [
   "/offers",
   "/onboarding",
   "/admin",
+  "/admin-unavailable",
 ];
 
 const NOINDEX_PREFIXES = [

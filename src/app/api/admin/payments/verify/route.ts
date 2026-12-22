@@ -8,7 +8,7 @@ import { logServerEvent } from "@/lib/logging/logger";
 
 export async function POST(request: NextRequest) {
   const session = await getCurrentSessionContext();
-  if (!session || !session.isAdmin) {
+  if (!session || !session.isAdmin || !session.roleVerified) {
     return NextResponse.json({ error: "Admin authorization required" }, { status: 403 });
   }
 
@@ -43,7 +43,28 @@ export async function POST(request: NextRequest) {
     p_admin_notes: adminNotes ?? null,
   });
 
-  if (!rpcRes.error && rpcRes.data) {
+  if (rpcRes.error) {
+    const rpcErrCode = (rpcRes.error as { code?: string }).code ?? "";
+    const rpcErrMsg = (rpcRes.error.message || "").toLowerCase();
+    const isRpcMissing =
+      rpcErrCode === "42883" ||
+      rpcErrCode === "PGRST202" ||
+      rpcErrMsg.includes("could not find the function") ||
+      rpcErrMsg.includes("does not exist");
+
+    if (!isRpcMissing) {
+      logServerEvent({
+        level: "error",
+        category: "payment",
+        message: rpcRes.error.message || "Payment verification RPC failed",
+        context: { paymentId, decision },
+      });
+      return NextResponse.json(
+        { error: "Payment verification failed. Please retry." },
+        { status: 500 }
+      );
+    }
+  } else if (rpcRes.data) {
     const out = rpcRes.data as {
       ok?: boolean;
       httpStatus?: number;

@@ -2,10 +2,16 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentSessionContext } from "@/lib/auth/session";
 import { createAdminSupabaseClient } from "@/lib/supabase/server";
-import { createOrderSchema } from "@/lib/validation/schemas";
+import { createOrderSchema, normalizeCouponCode } from "@/lib/validation/schemas";
 import { checkRateLimit } from "@/lib/security/rate-limit";
-import { evaluateCouponForOrder, type CouponRule } from "@/lib/growth/coupons";
+import {
+  evaluateCampaignEligibility,
+  evaluateCouponForOrder,
+  type CampaignRule,
+  type CouponRule,
+} from "@/lib/growth/coupons";
 import { recordFunnelEvent } from "@/lib/analytics/track-event";
+import { logServerEvent } from "@/lib/logging/logger";
 
 export async function POST(request: NextRequest) {
   const session = await getCurrentSessionContext();
@@ -56,20 +62,117 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Server-side coupon & optional campaign validation (never trusts client price)
+  const incomingCoupon = normalizeCouponCode(parsed.data.couponCode);
+  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  const randPart = crypto.randomBytes(3).toString("hex").toUpperCase();
+  const orderReference = `TLX-${datePart}-${randPart}`;
+
+  // Prefer atomic transactional RPC (locks coupon row FOR UPDATE & enforces limits under concurrency)
+  const rpcRes = await admin.rpc("examhub_create_order_atomic", {
+    p_user_id: session.userId,
+    p_plan_id: plan.id,
+    p_order_reference: orderReference,
+    p_coupon_code: incomingCoupon || null,
+    p_campaign_id: parsed.data.campaignId ?? null,
+  });
+
+  if (rpcRes.error) {
+    const rpcErrCode = (rpcRes.error as { code?: string }).code ?? "";
+    const rpcErrMsg = (rpcRes.error.message || "").toLowerCase();
+    const isRpcMissing =
+      rpcErrCode === "42883" ||
+      rpcErrCode === "PGRST202" ||
+      rpcErrMsg.includes("could not find the function") ||
+      rpcErrMsg.includes("does not exist");
+
+    if (!isRpcMissing) {
+      logServerEvent({
+        level: "error",
+        category: "payment",
+        message: rpcRes.error.message || "Order creation RPC failed",
+        context: { planId: plan.id },
+      });
+      return NextResponse.json({ error: "Could not create order" }, { status: 500 });
+    }
+  } else if (rpcRes.data) {
+    const out = rpcRes.data as {
+      ok?: boolean;
+      httpStatus?: number;
+      error?: string;
+      order?: Record<string, unknown>;
+      pricingBreakdown?: {
+        originalAmountInr: number;
+        discountAmountInr: number;
+        finalAmountInr: number;
+        couponCode: string | null;
+      };
+    };
+    if (!out.ok || !out.order || !out.pricingBreakdown) {
+      return NextResponse.json(
+        { error: out.error || "Could not create order" },
+        { status: out.httpStatus || 400 }
+      );
+    }
+    await recordFunnelEvent(admin, {
+      eventName: "checkout_started",
+      userId: session.userId,
+      planCode: plan.code,
+      metadata: {
+        orderReference: out.order.order_reference,
+        originalAmountInr: out.pricingBreakdown.originalAmountInr,
+        discountAmountInr: out.pricingBreakdown.discountAmountInr,
+        finalAmountInr: out.pricingBreakdown.finalAmountInr,
+      },
+    });
+    return NextResponse.json({
+      order: out.order,
+      plan,
+      pricingBreakdown: out.pricingBreakdown,
+    });
+  }
+
+  // Fallback path when migration 0013 RPC is not yet installed
   let couponId: string | null = null;
   let couponCodeSnapshot: string | null = null;
-  let campaignId: string | null = parsed.data.campaignId ?? null;
+  let campaignId: string | null = null;
   const originalAmountInr = plan.price_inr;
   let discountAmountInr = 0;
   let finalAmountInr = plan.price_inr;
 
-  const incomingCoupon = (parsed.data.couponCode || "").trim().toUpperCase();
+  if (parsed.data.campaignId) {
+    const { data: explicitCampaign, error: campErr } = await admin
+      .from("examhub_campaigns")
+      .select("id, is_active, starts_at, expires_at, applicable_plan_codes")
+      .eq("id", parsed.data.campaignId)
+      .maybeSingle();
+
+    if (campErr?.message?.includes("does not exist")) {
+      return NextResponse.json(
+        { error: "Campaign system requires Phase 8 migration 0011." },
+        { status: 503 }
+      );
+    }
+    if (!explicitCampaign) {
+      return NextResponse.json({ error: "Promotional campaign not found." }, { status: 404 });
+    }
+    const campCheck = evaluateCampaignEligibility({
+      campaign: explicitCampaign as CampaignRule,
+      planCode: plan.code,
+    });
+    if (!campCheck.valid) {
+      return NextResponse.json(
+        { error: campCheck.error || "Promotional campaign is not valid for this plan." },
+        { status: 400 }
+      );
+    }
+    campaignId = explicitCampaign.id;
+  }
+
   if (incomingCoupon) {
     const { data: coupon, error: couponErr } = await admin
       .from("examhub_coupons")
       .select("*")
-      .ilike("code", incomingCoupon)
+      .eq("code", incomingCoupon)
       .maybeSingle();
 
     if (couponErr?.message?.includes("does not exist")) {
@@ -117,20 +220,21 @@ export async function POST(request: NextRequest) {
     finalAmountInr = evalRes.finalPriceInr;
 
     if (!campaignId) {
-      const { data: linkedCamp } = await admin
+      const { data: linkedCamps } = await admin
         .from("examhub_campaigns")
-        .select("id")
+        .select("id, is_active, starts_at, expires_at, applicable_plan_codes")
         .eq("coupon_id", coupon.id)
-        .eq("is_active", true)
-        .limit(1)
-        .maybeSingle();
-      campaignId = linkedCamp?.id ?? null;
+        .eq("is_active", true);
+      const validLinked = (linkedCamps ?? []).find(
+        (c) =>
+          evaluateCampaignEligibility({
+            campaign: c as CampaignRule,
+            planCode: plan.code,
+          }).valid
+      );
+      campaignId = validLinked?.id ?? null;
     }
   }
-
-  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const randPart = crypto.randomBytes(3).toString("hex").toUpperCase();
-  const orderReference = `TLX-${datePart}-${randPart}`;
 
   const basePayload = {
     order_reference: orderReference,

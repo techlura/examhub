@@ -1,9 +1,30 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getRemainingDays, isExpiringSoon } from "./access";
+import { logServerEvent } from "../logging/logger";
 
 export interface ExpirySweepResult {
   expiredSubscriptions: number;
   deactivatedProductAccess: number;
+}
+
+/**
+ * Returns true ONLY when Supabase/PostgREST reports that the RPC function itself is missing
+ * (e.g., before migration 0010/0012 is installed). Permission errors (42501), relation errors (42P01),
+ * outages, and unexpected database errors MUST return false so callers fail closed.
+ */
+export function isMissingRpcError(
+  err: { code?: string | null; message?: string | null } | null | undefined
+): boolean {
+  if (!err) return false;
+  const code = (err.code ?? "").trim().toUpperCase();
+  if (code === "42883" || code === "PGRST202") {
+    return true;
+  }
+  const msg = (err.message ?? "").toLowerCase();
+  if (msg.includes("could not find the function")) {
+    return true;
+  }
+  return msg.includes("function") && msg.includes("does not exist");
 }
 
 /**
@@ -14,23 +35,65 @@ export async function expireElapsedSubscriptions(
   admin: SupabaseClient,
   nowDate: Date = new Date()
 ): Promise<ExpirySweepResult> {
-  // Prefer server-side atomic SQL function when migration 0010 is installed
-  const rpcRes = await admin.rpc("examhub_expire_elapsed_subscriptions");
-  if (!rpcRes.error && rpcRes.data) {
-    const d = rpcRes.data as Record<string, unknown>;
-    return {
-      expiredSubscriptions: Number(d.expiredSubscriptions ?? 0),
-      deactivatedProductAccess: Number(d.deactivatedProductAccess ?? 0),
-    };
+  // Prefer server-side atomic SQL function when migration 0010/0012 is installed
+  let rpcRes: { data: unknown; error: { code?: string | null; message?: string | null } | null };
+  try {
+    rpcRes = await admin.rpc("examhub_expire_elapsed_subscriptions");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Subscription expiry RPC network failure";
+    logServerEvent({
+      level: "error",
+      category: "cron",
+      message: msg,
+    });
+    throw err instanceof Error ? err : new Error(msg);
+  }
+
+  if (!rpcRes.error) {
+    if (rpcRes.data && typeof rpcRes.data === "object") {
+      const d = rpcRes.data as Record<string, unknown>;
+      return {
+        expiredSubscriptions: Number(d.expiredSubscriptions ?? 0),
+        deactivatedProductAccess: Number(d.deactivatedProductAccess ?? 0),
+      };
+    }
+    const invalidMsg = "Subscription expiry RPC returned an unexpected empty response";
+    logServerEvent({
+      level: "error",
+      category: "cron",
+      message: invalidMsg,
+    });
+    throw new Error(invalidMsg);
+  }
+
+  if (!isMissingRpcError(rpcRes.error)) {
+    const errMsg = rpcRes.error.message || "Subscription expiry RPC failed";
+    logServerEvent({
+      level: "error",
+      category: "cron",
+      message: errMsg,
+      context: { code: rpcRes.error.code ?? null },
+    });
+    throw new Error(errMsg);
   }
 
   const nowIso = nowDate.toISOString();
-  const { data: elapsedSubs } = await admin
+  const { data: elapsedSubs, error: elapsedErr } = await admin
     .from("examhub_subscriptions")
     .select("id, user_id, product_id, expires_at, examhub_plans(name)")
     .eq("status", "active")
     .not("expires_at", "is", null)
     .lte("expires_at", nowIso);
+
+  if (elapsedErr) {
+    logServerEvent({
+      level: "error",
+      category: "cron",
+      message: elapsedErr.message || "Failed to query elapsed subscriptions",
+      context: { code: (elapsedErr as { code?: string | null }).code ?? null },
+    });
+    throw new Error(elapsedErr.message || "Failed to query elapsed subscriptions");
+  }
 
   let expiredSubscriptions = 0;
   let deactivatedProductAccess = 0;
@@ -174,7 +237,16 @@ export async function syncStudentLifecycleNotifications(
   nowDate: Date = new Date()
 ): Promise<void> {
   const nowMs = nowDate.getTime();
-  await expireElapsedSubscriptions(admin, nowDate);
+  try {
+    await expireElapsedSubscriptions(admin, nowDate);
+  } catch (err) {
+    logServerEvent({
+      level: "warn",
+      category: "cron",
+      message: err instanceof Error ? err.message : "Lifecycle expiry check skipped",
+    });
+    return;
+  }
 
   const { data: activeSubs } = await admin
     .from("examhub_subscriptions")

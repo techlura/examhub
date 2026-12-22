@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getCurrentSessionContext } from "@/lib/auth/session";
 import { createAdminSupabaseClient } from "@/lib/supabase/server";
 import { expireElapsedSubscriptions } from "@/lib/subscriptions/lifecycle";
+import { logServerEvent } from "@/lib/logging/logger";
 
 export async function POST(request: NextRequest) {
   const cronSecret = process.env.CRON_SECRET?.trim();
@@ -21,6 +22,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Service unavailable" }, { status: 503 });
   }
 
-  const result = await expireElapsedSubscriptions(admin);
-  return NextResponse.json({ success: true, ...result });
+  try {
+    const result = await expireElapsedSubscriptions(admin);
+    return NextResponse.json({ success: true, ...result });
+  } catch (err) {
+    logServerEvent({
+      level: "error",
+      category: "cron",
+      message: err instanceof Error ? err.message : "Manual subscription expiry job failed",
+    });
+    return NextResponse.json({ error: "Subscription expiry job failed" }, { status: 500 });
+  }
 }
